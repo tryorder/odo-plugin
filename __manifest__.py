@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Order Connector',
-    'version': '2.0.4',
+    'version': '2.0.5',
     'category': 'Sales/Point of Sale',
     'summary': 'Two-way integration bridge between Odoo and the TryOrder platform',
     'description': """

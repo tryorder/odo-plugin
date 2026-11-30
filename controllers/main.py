@@ -306,12 +306,22 @@ class OrderConnectorController(http.Controller):
                     'extra_price': self._gross_price(
                         getattr(ci, 'extra_price', 0.0) or 0.0, taxes, currency),
                 })
-            combos.append({
+            group = {
                 'id': f"combo-{combo.id}",
                 'name_en': self._tr(combo, 'name', 'en_US'),
                 'name_ar': self._tr_ar(combo, 'name'),
                 'items': items,
-            })
+            }
+            # How many choices of this group one combo includes («4/4» in the
+            # POS). point_of_sale adds these from Odoo 19; without them the
+            # platform sold every group as a single pick, so a «choose 4
+            # salads» combo allowed one (marasimalmadina, 2026-11). Absent on
+            # older Odoo, where every group is one pick anyway.
+            for field in ('qty_free', 'qty_max'):
+                value = getattr(combo, field, None)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    group[field] = value
+            combos.append(group)
         return combos
 
     def _catalog_addons(self, product, taxes=None, currency=None):
