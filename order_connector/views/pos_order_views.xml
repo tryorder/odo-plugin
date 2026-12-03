@@ -16,6 +16,36 @@
                        decoration-success="connector_status in ('delivered','completed','picked_up','done')"
                        decoration-danger="connector_status in ('canceled','cancelled','rejected','failed')"/>
             </xpath>
+            <!-- The merchant reports what Odoo has no state for: the order system
+                 hears «ready» and «delivered» when they happen, not at session
+                 close. Hidden on an order the platform did not send. -->
+            <xpath expr="//header" position="inside">
+                <field name="connector_managed" invisible="1"/>
+                <button name="action_connector_ready" type="object"
+                        string="Ready · جاهز" class="btn-primary"
+                        invisible="not connector_managed or state == 'cancel' or connector_status in ('ready', 'delivered', 'completed', 'picked_up', 'canceled', 'cancelled', 'rejected')"/>
+                <button name="action_connector_delivered" type="object"
+                        string="Delivered · تم التسليم"
+                        invisible="not connector_managed or state == 'cancel' or connector_status in ('delivered', 'completed', 'picked_up', 'canceled', 'cancelled', 'rejected')"/>
+            </xpath>
         </field>
+    </record>
+
+    <!-- The same two reports from the orders list, for several at once. -->
+    <record id="action_pos_order_connector_ready" model="ir.actions.server">
+        <field name="name">Ready · جاهز</field>
+        <field name="model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">records.action_connector_ready()</field>
+    </record>
+    <record id="action_pos_order_connector_delivered" model="ir.actions.server">
+        <field name="name">Delivered · تم التسليم</field>
+        <field name="model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">records.action_connector_delivered()</field>
     </record>
 </odoo>
