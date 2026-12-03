@@ -4,8 +4,8 @@ import logging
 
 import requests
 
-import odoo
 from odoo import api, models, SUPERUSER_ID
+from odoo.modules.registry import Registry
 
 _logger = logging.getLogger(__name__)
 
@@ -92,7 +92,8 @@ class OrderConnectorWebhook(models.AbstractModel):
             status, ok, resp = OrderConnectorWebhook._deliver(url, headers, body)
             # Fresh cursor: the request transaction has already committed here.
             try:
-                registry = odoo.registry(dbname)
+                # odoo.registry() is gone in Odoo 19; Registry() is in every version.
+                registry = Registry(dbname)
                 with registry.cursor() as cr:
                     env = api.Environment(cr, SUPERUSER_ID, {})
                     env['order.connector.log'].create(
