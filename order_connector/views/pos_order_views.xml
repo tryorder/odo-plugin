@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Show the platform fulfilment status as a colored badge in the order
+         header, alongside the standard New / Paid / Posted statusbar. -->
+    <record id="view_pos_order_form_connector_status" model="ir.ui.view">
+        <field name="name">pos.order.form.connector.status</field>
+        <field name="model">pos.order</field>
+        <field name="inherit_id" ref="point_of_sale.view_pos_pos_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//header" position="inside">
+                <field name="connector_status"
+                       widget="badge"
+                       invisible="not connector_status"
+                       decoration-info="connector_status in ('pending','accepted','confirmed','preparing')"
+                       decoration-warning="connector_status in ('ready','on_the_way','dispatched','out_for_delivery')"
+                       decoration-success="connector_status in ('delivered','completed','picked_up','done')"
+                       decoration-danger="connector_status in ('canceled','cancelled','rejected','failed')"/>
+            </xpath>
+            <!-- The merchant reports what Odoo has no state for: the order system
+                 hears «ready» and «delivered» when they happen, not at session
+                 close. Hidden on an order the platform did not send. -->
+            <xpath expr="//header" position="inside">
+                <field name="connector_managed" invisible="1"/>
+                <button name="action_connector_ready" type="object"
+                        string="Ready · جاهز" class="btn-primary"
+                        invisible="not connector_managed or state == 'cancel' or connector_status in ('ready', 'delivered', 'completed', 'picked_up', 'canceled', 'cancelled', 'rejected')"/>
+                <button name="action_connector_delivered" type="object"
+                        string="Delivered · تم التسليم"
+                        invisible="not connector_managed or state == 'cancel' or connector_status in ('delivered', 'completed', 'picked_up', 'canceled', 'cancelled', 'rejected')"/>
+            </xpath>
+        </field>
+    </record>
+
+    <!-- The same two reports from the orders list, for several at once. -->
+    <record id="action_pos_order_connector_ready" model="ir.actions.server">
+        <field name="name">Ready · جاهز</field>
+        <field name="model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">records.action_connector_ready()</field>
+    </record>
+    <record id="action_pos_order_connector_delivered" model="ir.actions.server">
+        <field name="name">Delivered · تم التسليم</field>
+        <field name="model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_model_id" ref="point_of_sale.model_pos_order"/>
+        <field name="binding_view_types">list,form</field>
+        <field name="state">code</field>
+        <field name="code">records.action_connector_delivered()</field>
+    </record>
+</odoo>
