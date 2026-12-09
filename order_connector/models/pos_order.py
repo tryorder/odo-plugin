@@ -1,5 +1,14 @@
 # -*- coding: utf-8 -*-
+import logging
+
 from odoo import models, fields
+
+_logger = logging.getLogger(__name__)
+
+# System parameter: '1' invoices every connector order once it is paid, '0'
+# never does; unset follows Odoo's own rule, which invoices every POS order of
+# a Saudi company (ZATCA).
+AUTO_INVOICE_PARAM = 'order_connector.auto_invoice'
 
 
 class PosOrder(models.Model):
@@ -34,10 +43,86 @@ class PosOrder(models.Model):
                     continue
                 old_state = old_states.get(order.id)
                 new_state = order.state
+                # Invoicing moves a paid order to `invoiced` (16-18) or `done`
+                # (19), which the order system reads as «delivered». The
+                # invoice says nothing about the food, so that move is not told.
+                if (old_state == 'paid' and new_state in ('invoiced', 'done')
+                        and order.to_invoice):
+                    continue
                 if old_state != new_state and new_state in allowed_states:
                     order._order_connector_notify_status(old_state, new_state)
 
         return res
+
+    def action_pos_order_paid(self):
+        # Odoo's own POS invoices what its screen marked `to_invoice`, and an
+        # order made through the API never passes that screen. Marking it here
+        # lets the till and the payment wizard invoice it the way they invoice
+        # their own orders (after the picking). Our own intake does not: it
+        # calls `_order_connector_auto_invoice` itself, through Odoo's
+        # `action_pos_order_invoice`.
+        if not self.env.context.get('order_connector_intake'):
+            for order in self:
+                if not order.to_invoice and order._order_connector_can_invoice():
+                    order.to_invoice = True
+        return super().action_pos_order_paid()
+
+    def _order_connector_wants_invoice(self):
+        self.ensure_one()
+        value = (self.env['ir.config_parameter'].sudo()
+                 .get_param(AUTO_INVOICE_PARAM) or '').strip().lower()
+        if value in ('1', 'true', 'yes', 'on'):
+            return True
+        if value in ('0', 'false', 'no', 'off'):
+            return False
+        return self.company_id.country_id.code == 'SA'
+
+    def _order_connector_can_invoice(self, log=False):
+        self.ensure_one()
+        if not self.connector_managed or self.account_move \
+                or not self._order_connector_wants_invoice():
+            return False
+        if not self.config_id.invoice_journal_id:
+            if log:
+                _logger.warning(
+                    "Order Connector: pos.order %s not invoiced: POS %s has no invoice journal",
+                    self.id, self.config_id.display_name)
+            return False
+        if not self.partner_id:
+            if log:
+                _logger.warning("Order Connector: pos.order %s not invoiced: no customer", self.id)
+            return False
+        return True
+
+    def _order_connector_auto_invoice(self):
+        """Invoice a paid connector order once; never fails the order."""
+        for order in self:
+            if order.state != 'paid' or not order._order_connector_can_invoice(log=True):
+                continue
+            try:
+                with self.env.cr.savepoint():
+                    # generate_pdf=False is what Odoo's Saudi POS screen sends:
+                    # no PDF and no e-mail to the customer, and on 18/19
+                    # l10n_sa_edi_pos then reports the invoice to ZATCA at once.
+                    order.with_context(generate_pdf=False).action_pos_order_invoice()
+            except Exception:  # noqa: BLE001 - the order stays paid; the cashier can invoice it
+                _logger.exception("Order Connector: could not invoice pos.order %s", order.id)
+                continue
+            order._order_connector_report_to_zatca()
+
+    def _order_connector_report_to_zatca(self):
+        """Send the new invoice's e-invoicing documents now (16/17 wait for the cron)."""
+        self.ensure_one()
+        move = self.account_move
+        if not move or 'edi_document_ids' not in move._fields:
+            return
+        try:
+            with self.env.cr.savepoint():
+                move.sudo().edi_document_ids.filtered(
+                    lambda d: d.state == 'to_send' and d.edi_format_id._needs_web_services()
+                )._process_documents_web_services(with_commit=False)
+        except Exception:  # noqa: BLE001 - the EDI cron retries it
+            _logger.exception("Order Connector: ZATCA submission failed for %s", move.display_name)
 
     # Statuses the merchant reports from Odoo itself. A pos.order has no state
     # for either: it is `paid` when the customer pays and `done` when the
@@ -82,3 +167,17 @@ class PosOrder(models.Model):
             },
         }
         self.env['order.connector.webhook'].notify_after_commit(payload)
+
+
+class PosMakePayment(models.TransientModel):
+    _inherit = 'pos.make.payment'
+
+    def check(self):
+        # 17+ settle through `_process_saved_order`, which already invoices a
+        # `to_invoice` order; 16's wizard never invoices. Either way an order
+        # with an invoice is skipped.
+        res = super().check()
+        order = self.env['pos.order'].browse(self.env.context.get('active_id', False))
+        if order.exists():
+            order._order_connector_auto_invoice()
+        return res
