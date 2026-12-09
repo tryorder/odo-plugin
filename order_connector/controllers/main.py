@@ -352,6 +352,13 @@ class OrderConnectorController(http.Controller):
         for line in product.attribute_line_ids:
             attribute = line.attribute_id
             group_id = f"attr-{product.id}-{attribute.id}"
+            makes_variants = attribute.create_variant != 'no_variant'
+            # A value removed from the product stays as an archived
+            # (ptav_active False) record; the till no longer offers it.
+            values = line.product_template_value_ids.filtered(
+                lambda v: getattr(v, 'ptav_active', True))
+            if not values:
+                continue
             category = {
                 '_id': group_id,
                 'remoteId': group_id,
@@ -359,12 +366,14 @@ class OrderConnectorController(http.Controller):
                 'name_ar': self._tr_ar(attribute, 'name'),
                 'description_en': '',
                 'description_ar': '',
-                # Standard Odoo attribute lines have no "required" flag; default to optional.
-                'min_selection': 0,
-                'max_selection': 1 if attribute.display_type in ('radio', 'select', 'color') else len(line.product_template_value_ids),
+                # An attribute that makes variants (a size) is one pick out of
+                # its values, as the till's configurator asks it; one that
+                # does not (an extra) stays optional.
+                'min_selection': 1 if makes_variants else 0,
+                'max_selection': 1 if makes_variants or attribute.display_type in ('radio', 'select', 'color') else len(values),
                 'status': True,
             }
-            for ptav in line.product_template_value_ids:
+            for ptav in values:
                 add_on.append({
                     'modifierCategory': category,
                     'modifier': {
@@ -480,8 +489,11 @@ class OrderConnectorController(http.Controller):
             return
         try:
             session.action_pos_session_open()
-            if session.state != 'opened' and hasattr(session, 'set_opening_control'):
-                session.set_opening_control(session.cash_register_balance_start or 0.0, '')
+            # With cash control the session waits for the opening balance:
+            # `set_opening_control` on 18+, `set_cashbox_pos` on 16/17.
+            confirm = getattr(session, 'set_opening_control', None) or getattr(session, 'set_cashbox_pos', None)
+            if session.state != 'opened' and confirm:
+                confirm(session.cash_register_balance_start or 0.0, '')
         except Exception:  # noqa: BLE001
             _logger.exception("Order Connector: could not open POS session %s", session.id)
 
@@ -850,6 +862,48 @@ class OrderConnectorController(http.Controller):
             return res['total_excluded'], res['total_included']
         return unit_price * qty, unit_price * qty
 
+    def _variant_for(self, template, modifiers):
+        """The product.product a line's choices name, as the till's configurator picks it.
+
+        The catalog sends a product's attribute values as options `ptav-<id>`.
+        Booking the template's first variant and each value as a line of its
+        own put «Coffee (Small)» + «Large» on the order, the wrong variant for
+        stock, the kitchen and the receipt.
+
+        Returns (variant, [(modifier, ptav)] of this product's own values,
+        the other modifiers: combo picks, add-ons of other builds).
+        """
+        Ptav = request.env['product.template.attribute.value'].sudo()
+        picked, others = [], []
+        for modifier in modifiers:
+            ptav = Ptav.browse()
+            ref = str(modifier.get('id') or '')
+            if ref.startswith('ptav-') and ref[5:].isdigit():
+                ptav = Ptav.browse(int(ref[5:])).exists()
+            if ptav and ptav.product_tmpl_id == template:
+                picked.append((modifier, ptav))
+            else:
+                others.append(modifier)
+
+        variant = template.product_variant_id
+        chosen = Ptav.browse([v.id for _m, v in picked])
+        if chosen.filtered(lambda v: v.attribute_id.create_variant != 'no_variant'):
+            try:
+                # Values the customer was not asked for take the till's default.
+                combination = template._get_first_possible_combination(necessary_values=chosen)
+                found = template._get_variant_for_combination(combination)
+                if not found and template.has_dynamic_attributes() \
+                        and template._is_combination_possible(combination):
+                    found = template._create_product_variant(combination)
+                if found:
+                    variant = found
+                else:
+                    _logger.warning("Order Connector: no variant of %s for %s; using %s",
+                                    template.display_name, chosen.ids, variant.display_name)
+            except Exception:  # noqa: BLE001 - an order is never refused over this
+                _logger.exception("Order Connector: could not resolve the variant of %s", template.display_name)
+        return variant, picked, others
+
     def _build_pos_order(self, order, items, session):
         env = request.env
         ProductTemplate = env['product.template'].sudo()
@@ -875,7 +929,7 @@ class OrderConnectorController(http.Controller):
             if not template.exists():
                 raise ValueError(f"Unknown product_id {template_id}")
 
-            variant = template.product_variant_id
+            variant, picked, modifiers = self._variant_for(template, item.get('modifiers') or [])
             qty = float(item.get('qty') or 1)
             # Use the price the platform sends, including 0 (e.g. a free-product
             # coupon). Only fall back to the Odoo list price when no price is
@@ -889,6 +943,13 @@ class OrderConnectorController(http.Controller):
                 self._net_unit(float(item_price), taxes, currency, partner, variant)
                 if item_price is not None else template.list_price
             )
+            # The product's own attribute values (a size, a milk) are part of
+            # the product, as at the till: their price goes into the line and
+            # their names onto it, with no line of their own.
+            for modifier, _ptav in picked:
+                price += self._net_unit(
+                    float(modifier.get('price') or 0), taxes, currency, partner
+                ) * float(modifier.get('qty') or 1)
 
             # Main product line at its own price (add-ons are their own lines
             # below, not folded into this price).
@@ -899,6 +960,9 @@ class OrderConnectorController(http.Controller):
 
             line_note = self._as_text(item.get('note')) if item.get('note') else ''
             display_name = self._as_text(item.get('name')) or variant.name
+            if picked:
+                display_name = '%s (%s)' % (display_name, ', '.join(
+                    self._as_text(m.get('name')) or self._tr(v, 'name', 'en_US') for m, v in picked))
             if line_note:
                 # The pos.order backend form shows neither customer_note nor a
                 # per-line note column, so also collect notes to append to the
@@ -919,13 +983,18 @@ class OrderConnectorController(http.Controller):
             }
             if line_note_field and line_note:
                 line_vals[line_note_field] = line_note
+            # 17+ keep the values a line was made with; variant ones are
+            # already in the product, so only the others go here.
+            extras = [v.id for _m, v in picked if v.attribute_id.create_variant == 'no_variant']
+            if extras and 'attribute_value_ids' in env['pos.order.line']._fields:
+                line_vals['attribute_value_ids'] = [(6, 0, extras)]
             lines.append((0, 0, line_vals))
 
             # Selected add-ons / combo options as their own lines so they show
             # in the order with their quantity and price. They carry the parent
             # product's taxes, so the order total is unchanged versus folding
             # the add-on price into the main line.
-            for modifier in item.get('modifiers') or []:
+            for modifier in modifiers:
                 mod_price = self._net_unit(
                     float(modifier.get('price') or 0), taxes, currency, partner)
                 mod_qty = float(modifier.get('qty') or 1) * qty
@@ -1067,7 +1136,8 @@ class OrderConnectorController(http.Controller):
             # stays draft for the cashier to settle.
             paid = sum(pos_order.payment_ids.mapped('amount'))
             if pos_order.state == 'draft' and pos_order.payment_ids and paid + 0.01 >= amount_total:
-                pos_order.action_pos_order_paid()
+                pos_order.with_context(order_connector_intake=True).action_pos_order_paid()
+                pos_order._order_connector_auto_invoice()
         except Exception:  # noqa: BLE001 - the order still has a valid reference even if payment fails
             _logger.exception("Order Connector: could not pay pos order %s", pos_order.id)
 
@@ -1107,7 +1177,7 @@ class OrderConnectorController(http.Controller):
             if not template.exists():
                 raise ValueError(f"Unknown product_id {template_id}")
 
-            variant = template.product_variant_id
+            variant = self._variant_for(template, item.get('modifiers') or [])[0]
             qty = float(item.get('qty') or 1)
             # Use the price the platform sends, including 0 (e.g. a free-product
             # coupon). Only fall back to the Odoo list price when no price is
@@ -1257,7 +1327,14 @@ class OrderConnectorController(http.Controller):
         try:
             if status in ('canceled', 'cancelled', 'rejected'):
                 if is_pos:
-                    if order.state != 'cancel':
+                    # An invoiced order is already reported to ZATCA; cancelling
+                    # it here would leave that invoice standing. It takes a
+                    # refund (credit note) at the till, so only the badge moves.
+                    if order.account_move:
+                        _logger.warning(
+                            "Order Connector: pos.order %s is invoiced (%s); not cancelled, refund it",
+                            order.id, order.account_move.display_name)
+                    elif order.state != 'cancel':
                         order.write({'state': 'cancel'})
                 else:
                     order._action_cancel() if hasattr(order, '_action_cancel') else order.action_cancel()
