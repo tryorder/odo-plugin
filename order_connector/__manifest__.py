@@ -3,7 +3,7 @@
     'name': 'TryOrder',
     # Odoo Apps Store requires the version to be prefixed with the Odoo
     # series: <series>.<major>.<minor>.<patch>.<build>.
-    'version': '19.0.2.0.7',
+    'version': '20.0.2.0.7',
     'category': 'Sales/Point of Sale',
     'summary': 'Two-way POS integration between Odoo and the TryOrder ordering platform',
     'description': """
@@ -60,7 +60,7 @@ through a post-commit hook so they never block the POS.
     # produce them (static/description/screenshot_*.png).
     'images': ['static/description/icon.png'],
     'data': [
-        'security/ir.model.access.csv',
+        'security/ir.access.csv',
         'views/res_config_settings_view.xml',
         'views/connector_log_views.xml',
         'views/pos_order_views.xml',

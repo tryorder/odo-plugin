@@ -63,7 +63,7 @@ Installation
 Requirements
 ============
 
-* Odoo 18 Community.
+* Odoo 20 Community (this branch; 16.0–19.0 branches cover the earlier series).
 * Standard modules only: ``point_of_sale``, ``sale_management``, ``pos_sale``.
 
 License
