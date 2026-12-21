@@ -1,7 +1,8 @@
 # Order Connector — Odoo Module Deployment (DevOps)
 
 Install the **`order_connector`** Odoo addon onto a self-hosted Odoo instance
-(target: `https://odoo.order.sa`, **Odoo 18.0**). This module is the HTTP bridge
+(target: `https://odoo.order.sa`; this branch is the **Odoo 20.0** build, the
+`16.0`/`17.0`/`18.0`/`19.0` branches carry the same module for those series). This module is the HTTP bridge
 that connects Odoo to the TryOrder platform.
 
 > Custom modules **cannot** be installed from the Odoo web UI — the module folder
@@ -155,10 +156,10 @@ does not delete your products, orders, or POS data.
 
 ## 7. Notes / caveats
 
-- **Odoo version:** the module was developed and verified on **Odoo 17**; the
-  target is **Odoo 18**. It should install on 18, but please install on a
+- **Odoo version:** this branch (`20.0`, manifest `20.0.x.y.z`) is for **Odoo 20**
+  only; Odoo refuses a module whose version does not start with its own series.
+  Use the branch matching the server (`16.0` … `20.0`). Install on a
   **staging/test database first** and check the log for errors before production.
-  (The app team can adjust quickly if Odoo 18 flags an API difference.)
 - **Module name is fixed:** keep the folder named `order_connector`.
 - **No external dependencies:** no `pip install`, no OCA `queue_job` needed.
 - **Coordinate with the backend team** on which integration build is current

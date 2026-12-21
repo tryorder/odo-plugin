@@ -3,6 +3,8 @@ import secrets
 
 from odoo import models, fields
 
+from ..params import set_param
+
 
 class ResConfigSettings(models.TransientModel):
     _inherit = 'res.config.settings'
@@ -39,8 +41,9 @@ class ResConfigSettings(models.TransientModel):
         """Generate a fresh random API key and store it as a system parameter."""
         self.ensure_one()
         key = secrets.token_urlsafe(32)
-        self.env['ir.config_parameter'].sudo().set_param('order_connector.api_key', key)
-        self.connector_api_key = key
+        set_param(self.env, 'order_connector.api_key', key)
+        # The reload below re-reads the parameter into the form, so the
+        # transient settings record itself is left untouched.
         return {
             'type': 'ir.actions.client',
             'tag': 'reload',

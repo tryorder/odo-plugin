@@ -1,0 +1,49 @@
+# Throwaway Odoo 20 stack to validate the 20.0 build of the module.
+#   cd docker && docker compose -f docker-compose.odoo20.yml -p oc20 up -d
+# Odoo: http://localhost:8269   (Postgres is internal to the stack; the service is
+# named `db` because the shared odoo.conf says db_host = db)
+#
+# First database, with demo data and the module installed, from the host:
+#   docker compose -f docker-compose.odoo20.yml -p oc20 exec odoo20 \
+#     odoo -c /etc/odoo/odoo.conf -d oc20 \
+#     -i point_of_sale,pos_sale,sale_management,order_connector --stop-after-init
+# then restart the odoo20 service.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: odoo
+      POSTGRES_PASSWORD: odoo
+    volumes:
+      - oc20-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "odoo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  odoo20:
+    image: odoo:20.0
+    depends_on:
+      db:
+        condition: service_healthy
+    # Odoo 20 binds 127.0.0.1 by default (http_interface), which the port
+    # mapping cannot reach; listen on every interface inside the container.
+    command: ["odoo", "--http-interface=0.0.0.0"]
+    ports:
+      - "8269:8069"
+    environment:
+      HOST: db
+      USER: odoo
+      PASSWORD: odoo
+    volumes:
+      - oc20-data:/var/lib/odoo
+      - ./odoo.conf:/etc/odoo/odoo.conf:ro
+      # The module lives in order_connector/ on this branch; mount that folder
+      # (not the repo root) as the addon.
+      - ../order_connector:/mnt/extra-addons/order_connector:ro
+
+volumes:
+  oc20-db:
+  oc20-data:
