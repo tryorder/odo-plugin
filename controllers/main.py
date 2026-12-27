@@ -410,11 +410,46 @@ class OrderConnectorController(http.Controller):
             'kind': kind,
         })
 
+    def _existing_order(self, order):
+        """The order already made for this platform order, or None.
+
+        The platform retries a send it got no answer to (a timeout, a 5xx
+        after the commit), and each retry used to make another pos.order of
+        the same ticket: the till cooked it twice and the stock moved twice.
+        `provider_order_id` is the platform's own id for the order, kept on
+        every order this connector makes (`connector_provider_order_id`), so
+        a repeat is answered with the order it already made.
+        """
+        reference = self._as_text(order.get('provider_order_id'))
+        if not reference:
+            return None, None
+        env = request.env
+        pos_order = env['pos.order'].sudo().search(
+            [('connector_provider_order_id', '=', reference), ('state', '!=', 'cancel')],
+            order='id desc', limit=1)
+        if pos_order:
+            return pos_order, 'pos'
+        sale_order = env['sale.order'].sudo().search(
+            [('connector_provider_order_id', '=', reference), ('state', '!=', 'cancel')],
+            order='id desc', limit=1)
+        if sale_order:
+            return sale_order, 'sale'
+        return None, None
+
     def _create_order(self, order, items):
         """Prefer a pos.order so the order shows in Point of Sale > Orders.
         Falls back to a sale.order when no POS session is available or the
         pos.order can't be built (wrapped in a savepoint so a failed attempt
-        rolls back cleanly and doesn't leave a half-created order)."""
+        rolls back cleanly and doesn't leave a half-created order).
+
+        A platform order this connector already made is answered with that
+        order, never made again (see _existing_order)."""
+        existing, kind = self._existing_order(order)
+        if existing is not None:
+            _logger.info("Order Connector: %s %s already made for platform order %s; not made again",
+                         kind, existing.id, order.get('provider_order_id'))
+            return existing, kind
+
         session = None
         try:
             session = self._resolve_open_session(order.get('branch_id'))
@@ -758,7 +793,8 @@ class OrderConnectorController(http.Controller):
         using Odoo's own translations so the option matches the UI language
         (the same way the main product line does). The catalog exports add-on
         ids as 'ptav-<id>' (a product attribute value) and combo items as
-        'comboitem-<id>'; a plain integer is treated as a product id.
+        'comboitem-<id>'; a plain integer is a product id as the catalog
+        exports it (a product.template, see _addon_template).
         Returns (en, ar) with '' when unresolved."""
         mod_id = self._as_text(mod_id)
         if not mod_id:
@@ -776,12 +812,31 @@ class OrderConnectorController(http.Controller):
                 if ci.exists() and ci.product_id:
                     return self._tr(ci.product_id, 'name', 'en_US'), self._tr_ar(ci.product_id, 'name')
             if mod_id.isdigit():
-                prod = env['product.product'].sudo().browse(int(mod_id))
+                prod = env['product.template'].sudo().browse(int(mod_id))
                 if prod.exists():
                     return self._tr(prod, 'name', 'en_US'), self._tr_ar(prod, 'name')
         except Exception:  # noqa: BLE001 - fall back to the order-supplied name
             _logger.exception("Order Connector: could not resolve add-on name for %s", mod_id)
         return '', ''
+
+    def _addon_template(self, mod_id):
+        """The catalog product an add-on stands for, or an empty recordset.
+
+        A POS that sells its add-ons as products of their own (an espresso
+        shot with its recipe and stock, a flavour at 3.00) exports them in the
+        catalog like any product, and the platform may offer one as an option
+        of a drink. Such an option comes back with the product's own catalog
+        id — the product.template id, the plain number `_catalog_items`
+        exports — and is booked as a line of THAT product, so its price, tax,
+        recipe and stock are the product's and move once. Anything else
+        ('ptav-…' is a variant value, 'comboitem-…' a combo pick, a word a
+        platform-side label) is not a product and takes the service line.
+        """
+        mod_id = self._as_text(mod_id)
+        if not mod_id or not mod_id.isdigit():
+            return request.env['product.template'].sudo().browse()
+        template = request.env['product.template'].sudo().browse(int(mod_id))
+        return template if template.exists() else template.browse()
 
     def _addon_product(self, name_value, mod_id=None):
         """Find or create a POS service product for an order add-on / combo
@@ -985,15 +1040,25 @@ class OrderConnectorController(http.Controller):
             # product's taxes, so the order total is unchanged versus folding
             # the add-on price into the main line.
             for modifier in modifiers:
-                mod_price = self._net_unit(
-                    float(modifier.get('price') or 0), taxes, currency, partner)
                 mod_qty = float(modifier.get('qty') or 1) * qty
                 mod_name_value = modifier.get('name')
-                mod_sub, mod_incl = self._tax_amounts(taxes, currency, partner, mod_price, mod_qty)
+                # An add-on that is a catalog product of its own is booked as
+                # a line of that product, with the product's own taxes; any
+                # other add-on rides on a service product named after it and
+                # carries the parent's taxes.
+                addon_template = self._addon_template(modifier.get('id'))
+                if addon_template:
+                    addon = addon_template.product_variant_id
+                    mod_taxes = self._company_taxes(addon, company)
+                else:
+                    addon = self._addon_product(mod_name_value, modifier.get('id'))
+                    mod_taxes = taxes
+                mod_price = self._net_unit(
+                    float(modifier.get('price') or 0), mod_taxes, currency, partner, addon)
+                mod_sub, mod_incl = self._tax_amounts(mod_taxes, currency, partner, mod_price, mod_qty, addon)
                 amount_total += mod_incl
                 amount_tax += mod_incl - mod_sub
-                discount_bases.append((taxes, mod_incl))
-                addon = self._addon_product(mod_name_value, modifier.get('id'))
+                discount_bases.append((mod_taxes, mod_incl))
                 lines.append((0, 0, {
                     'product_id': addon.id,
                     'qty': mod_qty,
@@ -1001,7 +1066,7 @@ class OrderConnectorController(http.Controller):
                     'price_subtotal': mod_sub,
                     'price_subtotal_incl': mod_incl,
                     'discount': 0.0,
-                    'tax_ids': [(6, 0, taxes.ids if taxes else [])],
+                    'tax_ids': [(6, 0, mod_taxes.ids if mod_taxes else [])],
                     'full_product_name': self._as_text(mod_name_value) or addon.name,
                 }))
 
@@ -1179,9 +1244,14 @@ class OrderConnectorController(http.Controller):
             )
 
             name_parts = [self._as_text(item.get('name')) or template.name]
+            product_addons = []  # add-ons that are catalog products: their own lines
             for modifier in item.get('modifiers') or []:
                 mod_name = self._as_text(modifier.get('name')) or modifier.get('id')
                 mod_price = float(modifier.get('price') or 0)
+                addon_template = self._addon_template(modifier.get('id'))
+                if addon_template:
+                    product_addons.append((addon_template, modifier, mod_name, mod_price))
+                    continue
                 # Fold modifier prices into the line so the order total matches.
                 # The label keeps the price the customer saw; the line carries
                 # the amount before a tax that is added on top of it.
@@ -1198,6 +1268,22 @@ class OrderConnectorController(http.Controller):
             }))
             discount_bases.append(
                 (taxes, self._tax_amounts(taxes, currency, partner, price, qty, variant)[1]))
+
+            # An add-on that is a catalog product of its own (see
+            # _addon_template) is a line of that product, at its own taxes.
+            for addon_template, modifier, mod_name, mod_price in product_addons:
+                addon = addon_template.product_variant_id
+                mod_taxes = self._company_taxes(addon, company)
+                mod_qty = float(modifier.get('qty') or 1) * qty
+                mod_unit = self._net_unit(mod_price, mod_taxes, currency, partner, addon)
+                order_lines.append((0, 0, {
+                    'product_id': addon.id,
+                    'product_uom_qty': mod_qty,
+                    'price_unit': mod_unit,
+                    'name': self._as_text(mod_name) or addon.name,
+                }))
+                discount_bases.append(
+                    (mod_taxes, self._tax_amounts(mod_taxes, currency, partner, mod_unit, mod_qty, addon)[1]))
 
         if not order_lines:
             raise ValueError('No resolvable products in order.items')
