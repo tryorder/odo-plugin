@@ -3,6 +3,8 @@ import logging
 
 from odoo import models, fields
 
+from ..params import get_param
+
 _logger = logging.getLogger(__name__)
 
 # System parameter: '1' invoices every connector order once it is paid, '0'
@@ -44,8 +46,9 @@ class PosOrder(models.Model):
                 old_state = old_states.get(order.id)
                 new_state = order.state
                 # Invoicing moves a paid order to `invoiced` (16-18) or `done`
-                # (19), which the order system reads as «delivered». The
-                # invoice says nothing about the food, so that move is not told.
+                # (19; 20 leaves it `paid`), which the order system reads as
+                # «delivered». The invoice says nothing about the food, so that
+                # move is not told.
                 if (old_state == 'paid' and new_state in ('invoiced', 'done')
                         and order.to_invoice):
                     continue
@@ -69,8 +72,7 @@ class PosOrder(models.Model):
 
     def _order_connector_wants_invoice(self):
         self.ensure_one()
-        value = (self.env['ir.config_parameter'].sudo()
-                 .get_param(AUTO_INVOICE_PARAM) or '').strip().lower()
+        value = (get_param(self.env, AUTO_INVOICE_PARAM) or '').strip().lower()
         if value in ('1', 'true', 'yes', 'on'):
             return True
         if value in ('0', 'false', 'no', 'off'):
@@ -82,7 +84,7 @@ class PosOrder(models.Model):
         if not self.connector_managed or self.account_move \
                 or not self._order_connector_wants_invoice():
             return False
-        if not self.config_id.invoice_journal_id:
+        if not self._order_connector_invoice_journal():
             if log:
                 _logger.warning(
                     "Order Connector: pos.order %s not invoiced: POS %s has no invoice journal",
@@ -94,6 +96,16 @@ class PosOrder(models.Model):
             return False
         return True
 
+    def _order_connector_invoice_journal(self):
+        """The journal the POS invoices on: `invoice_journal_id` up to Odoo 19,
+        `journal_id` on Odoo 20 (the two were merged)."""
+        self.ensure_one()
+        config = self.config_id
+        for field in ('invoice_journal_id', 'journal_id'):
+            if field in config._fields:
+                return config[field]
+        return config.browse()
+
     def _order_connector_auto_invoice(self):
         """Invoice a paid connector order once; never fails the order."""
         for order in self:
@@ -102,7 +114,7 @@ class PosOrder(models.Model):
             try:
                 with self.env.cr.savepoint():
                     # generate_pdf=False is what Odoo's Saudi POS screen sends:
-                    # no PDF and no e-mail to the customer, and on 18/19
+                    # no PDF and no e-mail to the customer, and on 18/19/20
                     # l10n_sa_edi_pos then reports the invoice to ZATCA at once.
                     order.with_context(generate_pdf=False).action_pos_order_invoice()
             except Exception:  # noqa: BLE001 - the order stays paid; the cashier can invoice it
@@ -111,16 +123,29 @@ class PosOrder(models.Model):
             order._order_connector_report_to_zatca()
 
     def _order_connector_report_to_zatca(self):
-        """Send the new invoice's e-invoicing documents now (16/17 wait for the cron)."""
+        """Send the new invoice to ZATCA now (16/17 wait for the cron).
+
+        Up to Odoo 19 the invoice carries account_edi documents; Odoo 20
+        replaced them with one `l10n_sa_edi.document` per invoice, which
+        l10n_sa_edi_pos already posts inside `_generate_pos_order_invoice`
+        when the context carries generate_pdf=False, so here only a document
+        still `to_send` (a failed inline post, a journal onboarded later) is
+        sent. Never fails the order."""
         self.ensure_one()
         move = self.account_move
-        if not move or 'edi_document_ids' not in move._fields:
+        if not move:
             return
         try:
             with self.env.cr.savepoint():
-                move.sudo().edi_document_ids.filtered(
-                    lambda d: d.state == 'to_send' and d.edi_format_id._needs_web_services()
-                )._process_documents_web_services(with_commit=False)
+                if 'edi_document_ids' in move._fields:
+                    move.sudo().edi_document_ids.filtered(
+                        lambda d: d.state == 'to_send' and d.edi_format_id._needs_web_services()
+                    )._process_documents_web_services(with_commit=False)
+                elif 'l10n_sa_edi_document_id' in move._fields:
+                    document = move.sudo().l10n_sa_edi_document_id
+                    if document and document.state == 'to_send' \
+                            and hasattr(document, '_l10n_sa_post_zatca_edi'):
+                        document._l10n_sa_post_zatca_edi(False)
         except Exception:  # noqa: BLE001 - the EDI cron retries it
             _logger.exception("Order Connector: ZATCA submission failed for %s", move.display_name)
 

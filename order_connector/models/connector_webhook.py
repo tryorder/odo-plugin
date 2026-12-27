@@ -7,6 +7,8 @@ import requests
 from odoo import api, models, SUPERUSER_ID
 from odoo.modules.registry import Registry
 
+from ..params import get_param
+
 _logger = logging.getLogger(__name__)
 
 
@@ -23,20 +25,19 @@ class OrderConnectorWebhook(models.AbstractModel):
 
     def _build_request(self, payload):
         """Resolve URL/headers/body from config. Returns None if not configured."""
-        params = self.env['ir.config_parameter'].sudo()
-        base = (params.get_param('order_connector.gateway_base_url') or '').strip()
+        base = (get_param(self.env, 'order_connector.gateway_base_url') or '').strip()
         if not base:
             _logger.warning("Order Connector: gateway base URL not configured; skipping webhook %s", payload)
             return None
 
         url = base.rstrip('/') + '/webhook/odoo'
         headers = {'Content-Type': 'application/json'}
-        secret = params.get_param('order_connector.webhook_secret')
+        secret = get_param(self.env, 'order_connector.webhook_secret')
         if secret:
             headers['X-Webhook-Secret'] = secret
 
         body = dict(payload)
-        body.setdefault('tenant', params.get_param('order_connector.tenant'))
+        body.setdefault('tenant', get_param(self.env, 'order_connector.tenant'))
         return url, headers, body
 
     @staticmethod

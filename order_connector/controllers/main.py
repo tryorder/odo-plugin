@@ -8,6 +8,8 @@ import uuid as uuid_lib
 from odoo import http, SUPERUSER_ID, fields
 from odoo.http import request
 
+from ..params import get_param
+
 _logger = logging.getLogger(__name__)
 
 
@@ -24,7 +26,7 @@ class OrderConnectorController(http.Controller):
     # ------------------------------------------------------------------ #
     def _check_auth(self):
         """Return None when authorised, otherwise a JSON error response."""
-        expected = request.env['ir.config_parameter'].sudo().get_param('order_connector.api_key')
+        expected = get_param(request.env, 'order_connector.api_key')
         provided = request.httprequest.headers.get('X-Api-Key')
         if not expected:
             return self._json({'success': False, 'error': 'API key not configured in Odoo'}, status=503)
@@ -120,7 +122,6 @@ class OrderConnectorController(http.Controller):
         auth = self._check_auth()
         if auth:
             return auth
-        params = request.env['ir.config_parameter'].sudo()
         # installed_version reflects the manifest on disk, so after deploying a
         # new build (and restarting) it shows the running code's version —
         # lets the merchant verify which build is actually live.
@@ -128,7 +129,7 @@ class OrderConnectorController(http.Controller):
             [('name', '=', 'order_connector')], limit=1)
         return self._json({
             'success': True,
-            'tenant': params.get_param('order_connector.tenant'),
+            'tenant': get_param(request.env, 'order_connector.tenant'),
             'company': request.env.company.name,
             'version': '2.0',
             'module_version': module.installed_version if module else None,
@@ -242,8 +243,7 @@ class OrderConnectorController(http.Controller):
         """Public base URL. Uses web.base.url (set to the https public host when
         Odoo runs behind a TLS-terminating proxy) instead of host_url, which is
         http on the internal proxy hop and 301-redirects (IPD-209)."""
-        params = request.env['ir.config_parameter'].sudo()
-        base = (params.get_param('web.base.url') or '').strip() or request.httprequest.host_url
+        base = (get_param(request.env, 'web.base.url') or '').strip() or request.httprequest.host_url
         return base.rstrip('/')
 
     @staticmethod
@@ -481,19 +481,26 @@ class OrderConnectorController(http.Controller):
     def _open_session(self, session):
         """Move a session from 'opening_control' to 'opened'.
 
-        Up to Odoo 18, action_pos_session_open() does it. From Odoo 19 that
+        Up to Odoo 18, action_pos_session_open() does it. On Odoo 19 that
         method only prepares the session and the actual opening is done by
-        set_opening_control(); call it with the expected opening balance so no
-        cash difference is recorded."""
+        set_opening_control(); on Odoo 20 action_pos_session_open() no longer
+        exists and set_opening_control() does everything. Call what exists,
+        with the expected opening balance so no cash difference is recorded."""
         if session.state == 'opened':
             return
         try:
-            session.action_pos_session_open()
+            # Odoo 20 dropped action_pos_session_open(): set_opening_control()
+            # alone takes the session from opening_control to opened.
+            prepare = getattr(session, 'action_pos_session_open', None)
+            if prepare:
+                prepare()
             # With cash control the session waits for the opening balance:
-            # `set_opening_control` on 18+, `set_cashbox_pos` on 16/17.
+            # `set_opening_control` on 18+, `set_cashbox_pos` on 16/17. The
+            # expected balance field (cash_register_balance_start) is gone in
+            # 20, where the opening balance is read from the last session.
             confirm = getattr(session, 'set_opening_control', None) or getattr(session, 'set_cashbox_pos', None)
             if session.state != 'opened' and confirm:
-                confirm(session.cash_register_balance_start or 0.0, '')
+                confirm(getattr(session, 'cash_register_balance_start', 0.0) or 0.0, '')
         except Exception:  # noqa: BLE001
             _logger.exception("Order Connector: could not open POS session %s", session.id)
 
@@ -540,6 +547,10 @@ class OrderConnectorController(http.Controller):
                 'list_price': 0.0,
             })
         return prod
+
+    # The order-level note field: `general_note` on Odoo 16-18,
+    # `general_customer_note` on 19 and 20 (a sale.order keeps `note`).
+    _POS_ORDER_NOTE_FIELDS = ('general_customer_note', 'general_note', 'note')
 
     # Normalize the raw discount labels the platform sends into the names
     # merchants expect to see in Odoo.
@@ -904,6 +915,47 @@ class OrderConnectorController(http.Controller):
                 _logger.exception("Order Connector: could not resolve the variant of %s", template.display_name)
         return variant, picked, others
 
+    def _combo_picks(self, template, modifiers):
+        """Split a combo product's modifiers into its picks and the rest.
+
+        Returns ([(modifier, product.combo.item)], other modifiers). Empty
+        picks when the product is not a combo, the POS has no combo lines
+        (before Odoo 17) or no modifier names an item of this combo.
+        """
+        if template.type != 'combo' or 'combo_parent_id' not in request.env['pos.order.line']._fields:
+            return [], modifiers
+        Item = request.env['product.combo.item'].sudo()
+        picks, others = [], []
+        for modifier in modifiers:
+            ref = str(modifier.get('id') or '')
+            item = Item.browse()
+            if ref.startswith('comboitem-') and ref[10:].isdigit():
+                item = Item.browse(int(ref[10:])).exists()
+            if item and item.product_id and item.combo_id in template.combo_ids:
+                picks.append((modifier, item))
+            else:
+                others.append(modifier)
+        return picks, others
+
+    @staticmethod
+    def _combo_shares(gross, picks, currency):
+        """Split one combo's price (VAT included) over its picks.
+
+        Weighted by each pick's own list price times its count (equal shares
+        when none is priced), the last pick taking the rounding, so the
+        children add up to exactly what the customer paid for the combo.
+        """
+        weights = [max(item.product_id.lst_price or 0.0, 0.0) * float(m.get('qty') or 1) for m, item in picks]
+        if not any(weights):
+            weights = [float(m.get('qty') or 1) for m, _item in picks]
+        total = sum(weights)
+        shares, left = [], gross
+        for index, weight in enumerate(weights):
+            share = left if index == len(weights) - 1 else currency.round(gross * weight / total)
+            shares.append(share)
+            left -= share
+        return shares
+
     def _build_pos_order(self, order, items, session):
         env = request.env
         ProductTemplate = env['product.template'].sudo()
@@ -918,6 +970,7 @@ class OrderConnectorController(http.Controller):
         amount_tax = 0.0
         item_notes = []
         discount_bases = []  # (taxes, amount incl. tax) of each product/add-on line
+        combo_children = []  # (parent line uuid, [child line vals]) of each combo
         for item in items:
             template_id = item.get('product_id')
             if not template_id:
@@ -930,6 +983,7 @@ class OrderConnectorController(http.Controller):
                 raise ValueError(f"Unknown product_id {template_id}")
 
             variant, picked, modifiers = self._variant_for(template, item.get('modifiers') or [])
+            picks, modifiers = self._combo_picks(template, modifiers)
             qty = float(item.get('qty') or 1)
             # Use the price the platform sends, including 0 (e.g. a free-product
             # coupon). Only fall back to the Odoo list price when no price is
@@ -951,12 +1005,50 @@ class OrderConnectorController(http.Controller):
                     float(modifier.get('price') or 0), taxes, currency, partner
                 ) * float(modifier.get('qty') or 1)
 
+            children = []
+            if picks:
+                # A combo is booked as the till books it: the combo product at
+                # 0 and one child line per pick carrying its share of the price
+                # (plus the pick's own extra), taxed as the pick's product.
+                # Odoo 17+ invoice a combo line as a section with no amount, so
+                # a price left on the parent never reached the invoice and the
+                # entry did not balance.
+                gross = self._gross_price(price, taxes, currency, variant)
+                price, taxes = 0.0, taxes.browse()
+                Line = env['pos.order.line']
+                for (modifier, combo_item), share in zip(picks, self._combo_shares(gross, picks, currency)):
+                    child = combo_item.product_id
+                    units = float(modifier.get('qty') or 1)
+                    child_taxes = self._company_taxes(child, company)
+                    unit_gross = share / units + float(modifier.get('price') or 0)
+                    unit_price = self._net_unit(unit_gross, child_taxes, currency, partner, child)
+                    child_qty = units * qty
+                    child_sub, child_incl = self._tax_amounts(
+                        child_taxes, currency, partner, unit_price, child_qty, child)
+                    amount_total += child_incl
+                    amount_tax += child_incl - child_sub
+                    discount_bases.append((child_taxes, child_incl))
+                    child_vals = {
+                        'product_id': child.id,
+                        'qty': child_qty,
+                        'price_unit': unit_price,
+                        'price_subtotal': child_sub,
+                        'price_subtotal_incl': child_incl,
+                        'discount': 0.0,
+                        'tax_ids': [(6, 0, child_taxes.ids if child_taxes else [])],
+                        'full_product_name': self._as_text(modifier.get('name')) or child.display_name,
+                    }
+                    if 'combo_item_id' in Line._fields:
+                        child_vals['combo_item_id'] = combo_item.id
+                    children.append(child_vals)
+
             # Main product line at its own price (add-ons are their own lines
             # below, not folded into this price).
             subtotal, subtotal_incl = self._tax_amounts(taxes, currency, partner, price, qty, variant)
             amount_total += subtotal_incl
             amount_tax += subtotal_incl - subtotal
-            discount_bases.append((taxes, subtotal_incl))
+            if not picks:
+                discount_bases.append((taxes, subtotal_incl))
 
             line_note = self._as_text(item.get('note')) if item.get('note') else ''
             display_name = self._as_text(item.get('name')) or variant.name
@@ -988,6 +1080,11 @@ class OrderConnectorController(http.Controller):
             extras = [v.id for _m, v in picked if v.attribute_id.create_variant == 'no_variant']
             if extras and 'attribute_value_ids' in env['pos.order.line']._fields:
                 line_vals['attribute_value_ids'] = [(6, 0, extras)]
+            if children:
+                # The children are created after the order, under their parent
+                # (combo_parent_id), which is found back by the uuid set here.
+                line_vals['uuid'] = str(uuid_lib.uuid4())
+                combo_children.append((line_vals['uuid'], children))
             lines.append((0, 0, line_vals))
 
             # Selected add-ons / combo options as their own lines so they show
@@ -1056,12 +1153,6 @@ class OrderConnectorController(http.Controller):
             amount_tax += subtotal_incl - subtotal
 
         PosOrder = env['pos.order']
-        # Odoo 18's POS frontend loads synced orders and calls
-        # `pos_reference.includes(...)`. An unset Char field comes back as
-        # `false` (not null), which `?.` does not guard, so the Orders/Refund
-        # screen white-screens. Always give the order a real pos_reference and
-        # sequence_number (and a uuid on 17+), like a real POS order.
-        seq = self._next_pos_sequence(session)
         pos_vals = {
             'session_id': session.id,
             'company_id': company.id,
@@ -1072,11 +1163,21 @@ class OrderConnectorController(http.Controller):
             'amount_total': amount_total,
             'amount_paid': 0.0,
             'amount_return': 0.0,
-            'sequence_number': seq,
-            'pos_reference': 'Order %05d-%03d-%04d' % (0, session.id, seq),
             'connector_managed': True,
             'connector_provider_order_id': order.get('provider_order_id') or '',
         }
+        # Odoo 18's POS frontend loads synced orders and calls
+        # `pos_reference.includes(...)`. An unset Char field comes back as
+        # `false` (not null), which `?.` does not guard, so the Orders/Refund
+        # screen white-screens. Always give the order a real pos_reference and
+        # sequence_number (and a uuid on 17+), like a real POS order. From Odoo
+        # 19 the POS mints both itself on create (`_complete_values_from_session`,
+        # from the config's own sequences, the shape the till and the order
+        # name expect), so there they are left to it.
+        if not hasattr(config, '_get_next_order_refs'):
+            seq = self._next_pos_sequence(session)
+            pos_vals['sequence_number'] = seq
+            pos_vals['pos_reference'] = 'Order %05d-%03d-%04d' % (0, session.id, seq)
         if 'uuid' in PosOrder._fields:
             pos_vals['uuid'] = str(uuid_lib.uuid4())
         order_note = self._as_text(order.get('note'))
@@ -1086,11 +1187,15 @@ class OrderConnectorController(http.Controller):
         if item_notes:
             order_note = ('%s\n\nItem Notes:\n- %s' % (
                 order_note, '\n- '.join(item_notes))).strip()
-        note_field = self._first_field('pos.order', ['general_note', 'note'])
+        note_field = self._first_field('pos.order', self._POS_ORDER_NOTE_FIELDS)
         if note_field and order_note:
             pos_vals[note_field] = order_note
 
         pos_order = PosOrder.sudo().create(pos_vals)
+        for parent_uuid, children in combo_children:
+            parent = pos_order.lines.filtered(lambda line: line.uuid == parent_uuid)[:1]
+            env['pos.order.line'].sudo().create([
+                dict(child, order_id=pos_order.id, combo_parent_id=parent.id) for child in children])
 
         # Register the tender via add_payment. The wallet balance is prepaid
         # money and is always recorded as its OWN payment (never a discount line
@@ -1141,12 +1246,16 @@ class OrderConnectorController(http.Controller):
         except Exception:  # noqa: BLE001 - the order still has a valid reference even if payment fails
             _logger.exception("Order Connector: could not pay pos order %s", pos_order.id)
 
-        # A draft pos.order keeps Odoo's default name "/"; assign the config's
-        # order-ref sequence so it has a proper reference.
+        # A draft pos.order keeps Odoo's default name "/" (a paid one is named
+        # by Odoo itself); give it the reference the till would: Odoo 17+ name
+        # an order through _compute_order_name(), 16 through the config's
+        # order-ref sequence.
         if not pos_order.name or pos_order.name == '/':
             ref = None
             try:
-                if config.sequence_id:
+                if hasattr(pos_order, '_compute_order_name'):
+                    ref = pos_order.sudo()._compute_order_name(session)
+                elif getattr(config, 'sequence_id', False):
                     ref = config.sequence_id.sudo().next_by_id()
             except Exception:  # noqa: BLE001
                 ref = None
@@ -1354,7 +1463,7 @@ class OrderConnectorController(http.Controller):
                            'state': order.state, 'status': status})
 
     def _record_status_note(self, order, status):
-        note_field = self._first_field(order._name, ['general_note', 'note'])
+        note_field = self._first_field(order._name, self._POS_ORDER_NOTE_FIELDS)
         if not note_field or not status:
             return
         try:
