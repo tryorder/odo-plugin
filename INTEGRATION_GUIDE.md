@@ -252,6 +252,25 @@ Expect `{"success": true, "order_id": "<n>", "state": "sale"}`. In Odoo, open
 > via `OdooConfig` (populated in step 4), so it only works after a sync. The curl
 > above bypasses mapping by sending the Odoo `product_id` directly.
 
+Each item may carry `modifiers[]` (`{id, name, qty, price}`), the choices the
+customer made on it. Three kinds of id are understood:
+
+- `ptav-<id>` — one of the product's own attribute values (a size, a milk):
+  picks the matching **variant** and folds the price into the product line;
+- `comboitem-<id>` — a combo pick: its own line under the combo;
+- a plain number — the **catalog id of a product** (`product.template`): the
+  add-on IS a product of its own (an espresso shot, a flavour with its own
+  recipe and stock), booked as a line of **that product** at the price sent,
+  with the product's own taxes, quantity `modifier.qty × item.qty`. Nothing
+  is created in Odoo for it.
+
+Anything else (a word, an id the platform invented) becomes a service product
+named after the add-on, on the parent's taxes.
+
+Sending the same `provider_order_id` twice (a retry after a timeout) answers
+the order already made (`order_id` of the first) instead of making a second
+one; only a cancelled order is made again.
+
 ---
 
 ## 6. Status webhooks (Odoo → service-pos)
