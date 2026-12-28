@@ -206,7 +206,10 @@ class OrderConnectorController(http.Controller):
     def _product_domain(self, config):
         """Search domain for the products exported to a branch: available in
         POS, in the branch's company, and within its category limits."""
-        domain = [('available_in_pos', '=', True)]
+        # «Available in ORDER App» beside «Available in POS»: a product the
+        # merchant keeps off the app is not exported (it may still be offered
+        # inside an add-on group, see _catalog_addons).
+        domain = [('available_in_pos', '=', True), ('order_app_available', '=', True)]
         if config:
             company = config.company_id
             if company:
@@ -234,6 +237,24 @@ class OrderConnectorController(http.Controller):
                 'description_en': '',
                 'description_ar': '',
                 'parent_id': str(cat.parent_id.id) if cat.parent_id else None,
+                'sort': cat.sequence,
+            })
+        # The app's own sections (TryOrder › App Categories): a product that
+        # names one is exported under it instead of its POS category. Only
+        # the sections an exported product of this branch uses, after the POS
+        # categories so the app lists them in the merchant's order.
+        used = request.env['product.template'].sudo().search(
+            self._product_domain(config) + [('order_app_category_id', '!=', False)]
+        ).mapped('order_app_category_id').filtered('active').sorted(lambda c: (c.sequence, c.id))
+        for cat in used:
+            result.append({
+                '_id': f"app-{cat.id}",
+                'remoteId': f"app-{cat.id}",
+                'name_en': cat.name or '',
+                'name_ar': cat.name_ar or cat.name or '',
+                'description_en': '',
+                'description_ar': '',
+                'parent_id': None,
                 'sort': cat.sequence,
             })
         return result
@@ -274,6 +295,9 @@ class OrderConnectorController(http.Controller):
             # both index to the first category.
             pos_categs = product[categ_field] if categ_field else product.browse([])
             category_id = str(pos_categs[0].id) if pos_categs else None
+            app_category = product.order_app_category_id
+            if app_category and app_category.active:
+                category_id = f"app-{app_category.id}"
             has_image = bool(product.image_512)
             taxes = self._company_taxes(product, company)
             is_combo = product.type == 'combo'
@@ -289,9 +313,10 @@ class OrderConnectorController(http.Controller):
                 'price': self._gross_price(
                     product.list_price, taxes, currency, product.product_variant_id),
                 'category': category_id,
+                'sort': product.order_app_sequence or 0,
                 'is_disabled': not product.active,
                 'image_url': f"{base}/public/product/image/{product.id}" if has_image else None,
-                'add_on': self._catalog_addons(product, taxes, currency),
+                'add_on': self._catalog_addons(product, taxes, currency, company),
                 'combos': self._catalog_combos(product, taxes, currency) if is_combo else [],
             })
         return result
@@ -334,8 +359,9 @@ class OrderConnectorController(http.Controller):
             combos.append(group)
         return combos
 
-    def _catalog_addons(self, product, taxes=None, currency=None):
-        """Map Odoo product attributes -> modifier groups/options.
+    def _catalog_addons(self, product, taxes=None, currency=None, company=None):
+        """Map Odoo product attributes -> modifier groups/options, then the
+        app's own add-on groups (see below).
 
         Each attribute line becomes a modifier category; each of its values
         becomes a modifier (with price_extra as the option price).
@@ -383,6 +409,55 @@ class OrderConnectorController(http.Controller):
                         'name_ar': self._tr_ar(ptav, 'name'),
                         'price': self._gross_price(ptav.price_extra, taxes, currency),
                         'category': group_id,
+                    },
+                })
+        add_on.extend(self._catalog_app_addons(product, currency, company))
+        return add_on
+
+    def _catalog_app_addons(self, product, currency=None, company=None):
+        """The app's optional add-on groups on this product (the «ORDER App»
+        tab): each option is one of the merchant's products, exported as
+        ``prod-<template id>`` at that product's own price including its own
+        tax, so the order books it as a line of that product (see
+        _addon_template). A group is shared by every product that offers it;
+        the id is the group's, as a shared option list should be.
+        """
+        company = company or request.env.company
+        add_on = []
+        for group in product.order_app_addon_group_ids.filtered('active').sorted(lambda g: (g.sequence, g.id)):
+            lines = group.line_ids.filtered(
+                lambda l: l.product_id and l.product_id.active and l.product_id != product)
+            if not lines:
+                continue
+            group_id = f"app-addon-{group.id}"
+            category = {
+                '_id': group_id,
+                'remoteId': group_id,
+                'name_en': group.name or '',
+                'name_ar': group.name_ar or group.name or '',
+                'description_en': '',
+                'description_ar': '',
+                'min_selection': group._export_min(),
+                'max_selection': group._export_max(len(lines)),
+                'status': True,
+            }
+            for line in lines:
+                tmpl = line.product_id
+                add_on.append({
+                    'modifierCategory': category,
+                    'modifier': {
+                        # One option row per (group, product): the same
+                        # product in two groups is two options, or a reader
+                        # keyed by option id keeps one and empties the other.
+                        '_id': f"prod-{tmpl.id}-g{group.id}",
+                        'remoteId': f"prod-{tmpl.id}-g{group.id}",
+                        'name_en': self._tr(tmpl, 'name', 'en_US'),
+                        'name_ar': self._tr_ar(tmpl, 'name'),
+                        'price': self._gross_price(
+                            tmpl.list_price, self._company_taxes(tmpl, company), currency,
+                            tmpl.product_variant_id),
+                        'category': group_id,
+                        'max_qty': line.max_qty or None,
                     },
                 })
         return add_on
@@ -803,8 +878,8 @@ class OrderConnectorController(http.Controller):
         using Odoo's own translations so the option matches the UI language
         (the same way the main product line does). The catalog exports add-on
         ids as 'ptav-<id>' (a product attribute value) and combo items as
-        'comboitem-<id>'; a plain integer is a product id as the catalog
-        exports it (a product.template, see _addon_template).
+        'comboitem-<id>'; 'prod-<id>' or a plain integer is a product id as
+        the catalog exports it (a product.template, see _addon_template).
         Returns (en, ar) with '' when unresolved."""
         mod_id = self._as_text(mod_id)
         if not mod_id:
@@ -821,10 +896,9 @@ class OrderConnectorController(http.Controller):
                 ci = env['product.combo.item'].sudo().browse(int(m.group(1)))
                 if ci.exists() and ci.product_id:
                     return self._tr(ci.product_id, 'name', 'en_US'), self._tr_ar(ci.product_id, 'name')
-            if mod_id.isdigit():
-                prod = env['product.template'].sudo().browse(int(mod_id))
-                if prod.exists():
-                    return self._tr(prod, 'name', 'en_US'), self._tr_ar(prod, 'name')
+            prod = self._addon_template(mod_id)
+            if prod:
+                return self._tr(prod, 'name', 'en_US'), self._tr_ar(prod, 'name')
         except Exception:  # noqa: BLE001 - fall back to the order-supplied name
             _logger.exception("Order Connector: could not resolve add-on name for %s", mod_id)
         return '', ''
@@ -843,6 +917,9 @@ class OrderConnectorController(http.Controller):
         platform-side label) is not a product and takes the service line.
         """
         mod_id = self._as_text(mod_id)
+        m = re.match(r'^prod-(\d+)', mod_id or '')
+        if m:
+            mod_id = m.group(1)
         if not mod_id or not mod_id.isdigit():
             return request.env['product.template'].sudo().browse()
         template = request.env['product.template'].sudo().browse(int(mod_id))
