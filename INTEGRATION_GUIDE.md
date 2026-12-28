@@ -252,6 +252,48 @@ Expect `{"success": true, "order_id": "<n>", "state": "sale"}`. In Odoo, open
 > via `OdooConfig` (populated in step 4), so it only works after a sync. The curl
 > above bypasses mapping by sending the Odoo `product_id` directly.
 
+Each item may carry `modifiers[]` (`{id, name, qty, price}`), the choices the
+customer made on it. Three kinds of id are understood:
+
+- `ptav-<id>` — one of the product's own attribute values (a size, a milk):
+  picks the matching **variant** and folds the price into the product line;
+- `comboitem-<id>` — a combo pick: its own line under the combo;
+- a plain number — the **catalog id of a product** (`product.template`): the
+  add-on IS a product of its own (an espresso shot, a flavour with its own
+  recipe and stock), booked as a line of **that product** at the price sent,
+  with the product's own taxes, quantity `modifier.qty × item.qty`. Nothing
+  is created in Odoo for it.
+
+Anything else (a word, an id the platform invented) becomes a service product
+named after the add-on, on the parent's taxes.
+
+Sending the same `provider_order_id` twice (a retry after a timeout) answers
+the order already made (`order_id` of the first) instead of making a second
+one; only a cancelled order is made again.
+
+### The app menu from the product master (2.0.9)
+
+The merchant manages the app's menu in Odoo, beside the normal POS workflow:
+
+- **Available in ORDER App** (product form, beside *Available in POS*): off,
+  the product is not exported. Defaults to on, so an upgrade changes nothing
+  until the merchant unticks something. An add-on product may be off here and
+  still be offered inside a group.
+- **ORDER App tab** on the product: the *App Category* (TryOrder › App
+  Categories: English + Arabic name, order) exported as category `app-<id>`
+  in place of the POS category, the product's order inside it (`sort`), and
+  the *Optional add-on groups* (TryOrder › Add-on Groups: name, required,
+  min/max, a list of the merchant's own products with a per-line max).
+- Each add-on group is exported as a modifier category `app-addon-<group>`
+  with one modifier per product, id `prod-<template id>-g<group>`, at the
+  product's own price including its own tax. An order carrying such a
+  modifier books it as a line of that product (see above): price, taxes,
+  BoM and stock are the product's own.
+- Required choices (a size, a milk) stay on Attributes & Variants.
+
+The catalog is read when the platform syncs; after saving in Odoo, run the
+sync from the platform (PivotX / Konect / CP).
+
 ---
 
 ## 6. Status webhooks (Odoo → service-pos)
