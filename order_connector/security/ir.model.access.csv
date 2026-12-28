@@ -1,3 +1,12 @@
 id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
 access_order_connector_log_user,order.connector.log user,model_order_connector_log,base.group_user,1,0,0,0
 access_order_connector_log_system,order.connector.log system,model_order_connector_log,base.group_system,1,1,1,1
+access_order_connector_category_user,order.connector.category user,model_order_connector_category,base.group_user,1,0,0,0
+access_order_connector_category_pos_manager,order.connector.category pos manager,model_order_connector_category,point_of_sale.group_pos_manager,1,1,1,1
+access_order_connector_category_system,order.connector.category system,model_order_connector_category,base.group_system,1,1,1,1
+access_order_connector_addon_group_user,order.connector.addon.group user,model_order_connector_addon_group,base.group_user,1,0,0,0
+access_order_connector_addon_group_pos_manager,order.connector.addon.group pos manager,model_order_connector_addon_group,point_of_sale.group_pos_manager,1,1,1,1
+access_order_connector_addon_group_system,order.connector.addon.group system,model_order_connector_addon_group,base.group_system,1,1,1,1
+access_order_connector_addon_line_user,order.connector.addon.line user,model_order_connector_addon_line,base.group_user,1,0,0,0
+access_order_connector_addon_line_pos_manager,order.connector.addon.line pos manager,model_order_connector_addon_line,point_of_sale.group_pos_manager,1,1,1,1
+access_order_connector_addon_line_system,order.connector.addon.line system,model_order_connector_addon_line,base.group_system,1,1,1,1
