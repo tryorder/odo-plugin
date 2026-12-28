@@ -3,7 +3,7 @@
     'name': 'TryOrder',
     # Odoo Apps Store requires the version to be prefixed with the Odoo
     # series: <series>.<major>.<minor>.<patch>.<build>.
-    'version': '19.0.2.0.8',
+    'version': '19.0.2.0.9',
     'category': 'Sales/Point of Sale',
     'summary': 'Two-way POS integration between Odoo and the TryOrder ordering platform',
     'description': """
@@ -27,6 +27,10 @@ Features
   in English and Arabic, with images.
 * Branch-aware menus: each mapped POS (pos.config) receives only its own products,
   honoring the branch company and its Limit Categories settings.
+* The app menu from the product master: «Available in ORDER App» beside
+  «Available in POS», an «ORDER App» tab with the app category and optional
+  add-on groups whose options are your own products (an extra shot, a syrup),
+  booked on the order as the products they are.
 * Order sync: creates a real pos.order (visible in Point of Sale) with line notes,
   order notes, order type and the correct payment method.
 * Itemized discounts: Coupon, Wallet and Loyalty Points each appear as their own
@@ -64,5 +68,6 @@ through a post-commit hook so they never block the POS.
         'views/res_config_settings_view.xml',
         'views/connector_log_views.xml',
         'views/pos_order_views.xml',
+        'views/product_app_views.xml',
     ],
 }
