@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- The app menu, managed from the product master: «Available in ORDER
+         App» beside «Available in POS», and an «ORDER App» tab with the app
+         category, the order inside it and the optional add-on groups. -->
+    <record id="product_template_form_view_order_app" model="ir.ui.view">
+        <field name="name">product.template.form.order.app</field>
+        <field name="model">product.template</field>
+        <field name="inherit_id" ref="point_of_sale.product_template_form_view"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='available_in_pos']" position="after">
+                <field name="order_app_available"/>
+            </xpath>
+            <!-- Appended to the notebook rather than after the POS page: the
+                 POS page is named differently across Odoo versions. -->
+            <xpath expr="//notebook" position="inside">
+                <page string="ORDER App" name="order_app" invisible="not order_app_available">
+                    <group>
+                        <group string="Menu">
+                            <field name="order_app_category_id"/>
+                            <field name="order_app_sequence"/>
+                        </group>
+                        <group string="Optional add-ons">
+                            <field name="order_app_addon_group_ids" nolabel="1" colspan="2"
+                                   widget="many2many_tags"
+                                   options="{'no_quick_create': True}"/>
+                        </group>
+                    </group>
+                    <div class="text-muted">
+                        Required choices (a size, a milk) are the product's Attributes &amp; Variants.
+                        Add-on groups are managed under TryOrder › Add-on Groups; each option is one of your products.
+                    </div>
+                </page>
+            </xpath>
+        </field>
+    </record>
+
+    <!-- App categories -->
+    <record id="view_order_connector_category_list" model="ir.ui.view">
+        <field name="name">order.connector.category.list</field>
+        <field name="model">order.connector.category</field>
+        <field name="arch" type="xml">
+            <list string="App Categories" editable="bottom">
+                <field name="sequence" widget="handle"/>
+                <field name="name"/>
+                <field name="name_ar"/>
+                <field name="product_count" string="Products"/>
+                <field name="active" widget="boolean_toggle"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_order_connector_category" model="ir.actions.act_window">
+        <field name="name">App Categories</field>
+        <field name="res_model">order.connector.category</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">Create the app's sections</p>
+            <p>Assign products to them from the ORDER App tab of the product. A product with no app category is shown under its POS category.</p>
+        </field>
+    </record>
+
+    <!-- Add-on groups -->
+    <record id="view_order_connector_addon_group_list" model="ir.ui.view">
+        <field name="name">order.connector.addon.group.list</field>
+        <field name="model">order.connector.addon.group</field>
+        <field name="arch" type="xml">
+            <list string="Add-on Groups">
+                <field name="sequence" widget="handle"/>
+                <field name="name"/>
+                <field name="name_ar"/>
+                <field name="required"/>
+                <field name="min_selection"/>
+                <field name="max_selection"/>
+                <field name="product_count" string="Offered on"/>
+                <field name="active" widget="boolean_toggle"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_order_connector_addon_group_form" model="ir.ui.view">
+        <field name="name">order.connector.addon.group.form</field>
+        <field name="model">order.connector.addon.group</field>
+        <field name="arch" type="xml">
+            <form string="Add-on Group">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="name"/>
+                            <field name="name_ar"/>
+                            <field name="active" widget="boolean_toggle"/>
+                        </group>
+                        <group>
+                            <field name="required"/>
+                            <field name="min_selection"/>
+                            <field name="max_selection"/>
+                        </group>
+                    </group>
+                    <notebook>
+                        <page string="Add-ons" name="lines">
+                            <field name="line_ids">
+                                <list editable="bottom">
+                                    <field name="sequence" widget="handle"/>
+                                    <field name="product_id"/>
+                                    <field name="max_qty"/>
+                                </list>
+                            </field>
+                            <div class="text-muted">Each add-on is one of your products: its price, taxes, BoM and stock are the product's own, and an order books it as a line of that product.</div>
+                        </page>
+                        <page string="Offered on" name="products">
+                            <field name="product_ids" widget="many2many_tags" options="{'no_create': True}"/>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_order_connector_addon_group" model="ir.actions.act_window">
+        <field name="name">Add-on Groups</field>
+        <field name="res_model">order.connector.addon.group</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">Create an add-on group</p>
+            <p>«Coffee Add-ons» with an extra shot, caramel and vanilla, offered on the drinks you choose from the ORDER App tab of each product.</p>
+        </field>
+    </record>
+
+    <menuitem id="menu_order_connector_category"
+              name="App Categories"
+              parent="menu_order_connector_root"
+              action="action_order_connector_category"
+              sequence="10"/>
+    <menuitem id="menu_order_connector_addon_group"
+              name="Add-on Groups"
+              parent="menu_order_connector_root"
+              action="action_order_connector_addon_group"
+              sequence="11"/>
+</odoo>
