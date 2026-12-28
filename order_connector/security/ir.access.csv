@@ -1,3 +1,12 @@
 id,name,model_id,group_id/id,operation,domain
 access_order_connector_log_user,order.connector.log user,order.connector.log,base.group_user,r,
 access_order_connector_log_system,order.connector.log system,order.connector.log,base.group_system,crud,
+access_order_connector_category_user,order.connector.category user,order.connector.category,base.group_user,r,
+access_order_connector_category_pos_manager,order.connector.category pos manager,order.connector.category,point_of_sale.group_pos_manager,crud,
+access_order_connector_category_system,order.connector.category system,order.connector.category,base.group_system,crud,
+access_order_connector_addon_group_user,order.connector.addon.group user,order.connector.addon.group,base.group_user,r,
+access_order_connector_addon_group_pos_manager,order.connector.addon.group pos manager,order.connector.addon.group,point_of_sale.group_pos_manager,crud,
+access_order_connector_addon_group_system,order.connector.addon.group system,order.connector.addon.group,base.group_system,crud,
+access_order_connector_addon_line_user,order.connector.addon.line user,order.connector.addon.line,base.group_user,r,
+access_order_connector_addon_line_pos_manager,order.connector.addon.line pos manager,order.connector.addon.line,point_of_sale.group_pos_manager,crud,
+access_order_connector_addon_line_system,order.connector.addon.line system,order.connector.addon.line,base.group_system,crud,
